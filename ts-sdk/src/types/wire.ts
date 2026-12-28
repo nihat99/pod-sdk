@@ -44,6 +44,7 @@ export interface WireMarketDynamics {
   low_24h: WireDecimal;
   price_change_24h: number; // bps
   oracle_price?: WireDecimal | null;
+  internal?: boolean;
   mark_price?: WireDecimal | null;
   funding_rate?: WireDecimal | null;
   funding_index?: WireDecimal | null;
@@ -81,6 +82,7 @@ export interface WireCandle {
   quote_volume: WireDecimal;
   oracle_price?: WireDecimal | null; // perp only
   mark_price?: WireDecimal | null; // perp only
+  funding_rate?: WireDecimal | null; // perp only
 }
 
 /** GET /clob/candles envelope: candles + continuation metadata. */
@@ -164,6 +166,7 @@ export interface WireSpotPosition extends WireSpotHolding {
 export interface WirePerpPosition {
   kind: "perp";
   orderbook_id: Hex;
+  base_symbol: string;
   side: "long" | "short";
   size: WireDecimal;
   notional: WireDecimal;
@@ -231,6 +234,7 @@ export interface WireTrigger {
   ioc: boolean;
   deadline: number | string;
   end: number | string;
+  parent_order_id?: Hex | null;
 }
 
 export interface WireTriggersPage {
