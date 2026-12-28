@@ -112,6 +112,7 @@ const CLOB_TEST_ABI = parseAbi([
   "function update(bytes32 orderbookId, bytes32 updatedOrder, uint256 newSize, uint256 newPrice, address token, uint128 deadline)",
   "function submitTrigger(bytes32 orderbookId, int256 size, uint256 limitPrice, uint256 triggerPrice, uint8 triggerType, uint8 grouping, uint128 deadline, uint128 ttl, bool reduceOnly, bool ioc)",
   "function updateTrigger(bytes32 orderbookId, bytes32 triggerOrder, int256 newSize, uint256 newLimitPrice, uint256 newTriggerPrice, uint128 deadline)",
+  "function submitOrderTrigger(bytes32 orderbookId, bytes32 parentOrder, int256 size, uint256 limitPrice, uint256 triggerPrice, uint8 triggerType, uint128 deadline, uint128 ttl, bool ioc)",
   "function updateV2(bytes32 orderbookId, bytes32 updatedOrder, uint256 newSize, uint256 newPrice, uint128 deadline, uint128 ttl)",
   "function submitBatch(bytes[] inner)",
 ]);
@@ -119,7 +120,7 @@ const CLOB_TEST_ABI = parseAbi([
 /** The `size` a built leg encodes; the amend calls carry the order id before it. */
 const encodedSize = (tx: { data: `0x${string}` }) => {
   const { functionName, args } = decodeFunctionData({ abi: CLOB_TEST_ABI, data: tx.data });
-  return args![functionName === "update" || functionName === "updateTrigger" ? 2 : 1] as bigint;
+  return args![functionName === "update" || functionName === "updateTrigger" || functionName === "submitOrderTrigger" ? 2 : 1] as bigint;
 };
 
 const order = (over: Partial<Parameters<typeof buildSubmitOrder>[0]> = {}) =>
@@ -313,6 +314,57 @@ describe("buildOrderWithTriggers", () => {
     expect([tp![2], tp![9]]).toEqual([2n * 10n ** 18n, false]);
     expect([sl![2], sl![9]]).toEqual([95n * 10n ** 16n, true]);
   });
+
+  it("ties both exits to the entry at position 0 when tiedToEntry", () => {
+    const tx = buildOrderWithTriggers({
+      orderbookId: ORDERBOOK, side: "buy", orderType: "limit", price: 10n ** 18n, size: 3n * LOT, lotSize: LOT,
+      takeProfit: { triggerPrice: 2n * 10n ** 18n }, stopLoss: { triggerPrice: 10n ** 18n },
+      deadline: 1_700_000_000_000, tiedToEntry: true,
+    });
+    const { args } = decodeFunctionData({ abi: CLOB_TEST_ABI, data: tx.data });
+    const [, tp, sl] = (args![0] as `0x${string}`[]).map((data) => decodeFunctionData({ abi: CLOB_TEST_ABI, data }));
+    for (const leg of [tp!, sl!]) {
+      expect(leg.functionName).toBe("submitOrderTrigger");
+      expect(leg.args![1]).toBe(`0x${"0".repeat(64)}`);
+      expect(leg.args![2]).toBe(-3n * LOT);
+    }
+    // ioc is the last argument: the stop on its default bound fires ioc, the TP does not.
+    expect([tp!.args![8], sl!.args![8]]).toEqual([false, true]);
+  });
+
+  it("passes a leg's own ioc through", () => {
+    const tx = buildOrderWithTriggers({
+      orderbookId: ORDERBOOK, side: "buy", orderType: "limit", price: 10n ** 18n, size: 3n * LOT, lotSize: LOT,
+      stopLoss: { triggerPrice: 10n ** 18n, ioc: false }, deadline: 1_700_000_000_000,
+    });
+    const { args } = decodeFunctionData({ abi: CLOB_TEST_ABI, data: tx.data });
+    expect(decodeFunctionData({ abi: CLOB_TEST_ABI, data: (args![0] as `0x${string}`[])[1]! }).args![9]).toBe(false);
+  });
+
+  it("refuses a tied exit of size 0, which would sink the whole batch", () => {
+    expect(() => withTp({ sizeFraction: 0 })).not.toThrow();
+    expect(() => buildOrderWithTriggers({
+      orderbookId: ORDERBOOK, side: "buy", orderType: "limit", price: 10n ** 18n, size: 3n * LOT, lotSize: LOT,
+      takeProfit: { triggerPrice: 2n * 10n ** 18n, sizeFraction: 0 }, deadline: 1_700_000_000_000, tiedToEntry: true,
+    })).toThrow(RangeError);
+  });
+});
+
+describe("buildSubmitTrigger with parentOrder", () => {
+  const tied = (parentOrder: Hash | number) => buildSubmitTrigger({
+    orderbookId: ORDERBOOK, side: "sell", size: LOT, triggerType: "take_profit", triggerPrice: 10n ** 18n,
+    parentOrder, deadline: 1_700_000_000_000,
+  });
+
+  it("passes a resting order's id through", () => {
+    expect(decodeFunctionData({ abi: CLOB_TEST_ABI, data: tied(TX).data }).args![1]).toBe(TX);
+  });
+
+  it("refuses a batch position a batch cannot have", () => {
+    expect(() => tied(64)).toThrow(RangeError);
+    expect(() => tied(-1)).toThrow(RangeError);
+    expect(() => tied(1.5)).toThrow(RangeError);
+  });
 });
 
 describe("protectivePrice", () => {
@@ -376,15 +428,14 @@ describe("DelegatedWallet.submit", () => {
     const sent: Hex[] = [];
     const receiptQueries: string[] = [];
     const sentAt: number[] = [];
-    let signs = 0;
+    const methods: string[] = [];
     const fetchFn = vi.fn(async (_url: unknown, init?: RequestInit) => {
       const req = JSON.parse(String(init!.body)) as { id: number; method: string; params: unknown[] };
+      methods.push(req.method);
       let reply: Reply;
-      if (overrides[req.method]) {
-        if (req.method === "eth_gasPrice") signs++;
-        reply = overrides[req.method]!;
-      } else switch (req.method) {
-        case "eth_gasPrice": signs++; reply = { result: "0x1" }; break;
+      if (overrides[req.method]) reply = overrides[req.method]!;
+      else switch (req.method) {
+        case "eth_gasPrice": reply = { result: "0x1" }; break;
         case "eth_getTransactionCount": reply = { result: `0x${(nonces.length > 1 ? nonces.shift()! : nonces[0]!).toString(16)}` }; break;
         case "eth_getTransactionReceipt": receiptQueries.push(req.params[0] as string);
           reply = { result: receipts.length > 1 ? receipts.shift() : receipts[0] };
@@ -394,7 +445,6 @@ describe("DelegatedWallet.submit", () => {
           sentAt.push(Date.now());
           reply = sends.shift()!;
           break;
-        case "eth_chainId": reply = { result: "0x50d" }; break;
         default: reply = { error: { code: -32601, message: "Method not found" } };
       }
       if (reply === "hang") {
@@ -408,7 +458,7 @@ describe("DelegatedWallet.submit", () => {
       master: master.address, chainId: 1293, rpcUrl: "http://rpc", ttlMs: 3_600_000, fetch: fetchFn,
       signTypedData: (td) => master.signTypedData(td),
     });
-    return { wallet, sent, sentAt, receiptQueries, signs: () => signs };
+    return { wallet, sent, sentAt, receiptQueries, methods, signs: () => methods.filter((m) => m === "eth_gasPrice").length };
   }
 
   const TX_REQ: PodTxRequest = {
@@ -429,6 +479,15 @@ describe("DelegatedWallet.submit", () => {
     await vi.advanceTimersByTimeAsync(11_000);
     return pending;
   };
+
+  it("reads only the gas price and the nonce before the send", async () => {
+    const { wallet, sent, methods } = await setup([{ result: "0xok" }], [3]);
+    expect(await wallet.submit(TX_REQ)).toBe("0xok");
+    expect(methods).toEqual(["eth_gasPrice", "eth_getTransactionCount", "eth_sendRawTransaction"]);
+    expect(parseTransaction(sent[0]!)).toMatchObject({
+      type: "eip1559", chainId: 1293, nonce: 3, maxFeePerGas: 1n, gas: 1_000_000n, to: CLOB_ADDRESS,
+    });
+  });
 
   it("re-signs with a fresh nonce after a rejection on the first attempt, without a receipt check", async () => {
     const { wallet, sent, receiptQueries } = await setup([PAST_NONCE, { result: "0xok" }], [3, 4]);
@@ -489,10 +548,11 @@ describe("DelegatedWallet.submit", () => {
     expect(signs()).toBe(1);
   });
 
-  it.each(["eth_gasPrice", "eth_getTransactionCount"])("gives up within the budget when %s hangs", async (method) => {
-    const { wallet, sent } = await setup([], [3], [null], { [method]: "hang" });
+  it.each(["eth_gasPrice", "eth_getTransactionCount"])("reads in parallel and gives up within the budget when %s hangs", async (method) => {
+    const { wallet, sent, methods } = await setup([], [3], [null], { [method]: "hang" });
     const err = await settle(() => wallet.submit(TX_REQ));
     expect(String(err)).toContain("submit gave up after 10s");
+    expect(methods).toEqual(["eth_gasPrice", "eth_getTransactionCount"]);
     expect(sent).toHaveLength(0);
   });
 
